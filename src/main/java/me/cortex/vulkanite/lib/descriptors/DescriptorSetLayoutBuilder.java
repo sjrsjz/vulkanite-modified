@@ -7,6 +7,7 @@ import org.lwjgl.vulkan.VkDescriptorSetLayoutCreateInfo;
 
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
@@ -47,10 +48,12 @@ public final class DescriptorSetLayoutBuilder {
         try (var stack = stackPush()) {
             var nativeBindings = VkDescriptorSetLayoutBinding.calloc(bindings.size(), stack);
             var nativeFlags = stack.callocInt(bindings.size());
+            Map<Integer, Integer> descriptorCounts = new LinkedHashMap<>();
             for (int i = 0; i < bindings.size(); i++) {
                 var binding = bindings.get(i);
                 nativeBindings.get(i).set(binding.index(), binding.type(), binding.count(), binding.stages(), null);
                 nativeFlags.put(i, bindingFlags.getOrDefault(binding.index(), 0));
+                descriptorCounts.merge(binding.type(), binding.count(), Integer::sum);
             }
             var info = VkDescriptorSetLayoutCreateInfo.calloc(stack).sType$Default().flags(flags).pBindings(nativeBindings);
             if (!bindingFlags.isEmpty()) {
@@ -59,7 +62,7 @@ public final class DescriptorSetLayoutBuilder {
 
             var result = stack.mallocLong(1);
             _CHECK_(vkCreateDescriptorSetLayout(context.device, info, null, result), "Create Vulkanite descriptor layout");
-            return new VDescriptorSetLayout(context, result.get(0), bindings.stream().mapToInt(Binding::type).toArray());
+            return new VDescriptorSetLayout(context, result.get(0), descriptorCounts);
         }
     }
 }

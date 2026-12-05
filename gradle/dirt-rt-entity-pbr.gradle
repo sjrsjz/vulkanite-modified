@@ -1,0 +1,126 @@
+tasks.register('prepareDirtRtEntityPbr') {
+    group = 'shaderpacks'
+    description = 'Build a Dirt RT copy that samples entity LabPBR maps'
+    doLast {
+        def input = providers.gradleProperty('shaderpack').orNull
+        if (input == null) throw new GradleException('Supply -Pshaderpack pointing to the Dirt RT directory')
+        def source = new File(file(input), 'shaders').canonicalFile
+        def destination = layout.buildDirectory.dir('shaderpacks/Dirt RT Entity PBR/shaders').get().asFile.canonicalFile
+        def scene = 'lib/rt/raytrace/scene.glsl'
+        def mipmap = 'lib/rt/mipmap.glsl'
+        def properties = 'shaders.properties'
+        def entityPbr = 'lib/rt/vulkanite/entity_pbr.glsl'
+        if (![scene, mipmap, properties].every { new File(source, it).isFile() }) {
+            throw new GradleException("Dirt RT shader files not found in ${source}")
+        }
+        if (destination.toPath().startsWith(source.toPath()) || source.toPath().startsWith(destination.toPath())) {
+            throw new GradleException('Choose a different Dirt RT directory as the input')
+        }
+
+        def files = [scene, mipmap, properties].collectEntries { name ->
+            [(name): new File(source, name).getText('UTF-8').replace('\r\n', '\n')]
+        }
+        def writePack = { updates ->
+            project.sync { copy ->
+                copy.from(source)
+                copy.into(destination)
+            }
+            updates.each { name, contents ->
+                def target = new File(destination, name)
+                target.parentFile.mkdirs()
+                target.setText(contents, 'UTF-8')
+            }
+            logger.lifecycle("Dirt RT Entity PBR prepared at ${destination.parentFile}")
+        }
+        if (new File(source, entityPbr).isFile() && files[scene].contains("#include \"/${entityPbr}\"") &&
+                (files[properties] =~ /(?m)^[ \t]*rt\.entityPbr[ \t]*=[ \t]*true\b/).find()) {
+            writePack([:])
+            return
+        }
+        def edit = { name, anchor, replacement ->
+            def original = files[name]
+            int at = original.indexOf(anchor)
+            if (at < 0 || original.lastIndexOf(anchor) != at) {
+                throw new GradleException("Entity PBR integration could not locate a unique anchor in ${name}")
+            }
+            files[name] = original.substring(0, at) + replacement + original.substring(at + anchor.length())
+        }
+        boolean modern = files[scene].contains('int index = surface.entityTexture;')
+        def filterArgument = modern ? 'filterValue' : 'footprint'
+
+        // Share the texel selection between wrapped terrain and clamped entity UVs.
+        edit(mipmap,
+                'vec4 rtFetchAtlasSemanticTexel(sampler2D textureSampler, vec2 uv,\n        vec4 atlas, ivec2 baseTextureSize) {',
+                'ivec2 rtAtlasSemanticTexel(vec2 uv, vec4 atlas, ivec2 baseTextureSize, bool wrapWithinAtlasBox) {')
+        edit(mipmap, '    vec2 local = fract((uv - atlas.xy) / safeExtent);', '''    vec2 local = (uv - atlas.xy) / safeExtent;
+    local = wrapWithinAtlasBox ? fract(local) : clamp(local, 0.0, 1.0);''')
+        edit(mipmap, '    return texelFetch(textureSampler, spriteOrigin + localTexel, 0);\n}', '''    return clamp(spriteOrigin + localTexel, ivec2(0), baseTextureSize - ivec2(1));
+}
+
+vec4 rtFetchAtlasSemanticTexel(sampler2D textureSampler, vec2 uv,
+        vec4 atlas, ivec2 baseTextureSize) {
+    return texelFetch(textureSampler, rtAtlasSemanticTexel(uv, atlas, baseTextureSize, true), 0);
+}''')
+
+        // SPIR-V requires the combined sampler to be constructed at each texture instruction.
+        def specialize = { name, renamed ->
+            def signature = "vec4 ${name}(sampler2D textureSampler,"
+            int start = files[mipmap].indexOf(signature)
+            int end = start < 0 ? -1 : files[mipmap].indexOf('\n}', start)
+            if (end < 0) throw new GradleException("Entity PBR integration could not find ${name} in ${mipmap}")
+            files[mipmap].substring(start, end + 2).replace(signature, "vec4 ${renamed}(uint mapIndex,")
+        }
+        def entityFilter = specialize('rtSampleAnisotropic', 'rtSampleEntityPbrAnisotropic')
+                .replace('textureLod(textureSampler,', 'textureLod(vltEntityPbrMap(mapIndex),')
+        def entitySpecular = specialize('rtSampleLabPbrSpecular', 'rtSampleEntityPbrSpecular')
+                .replace('rtSampleAnisotropic(textureSampler,', 'rtSampleEntityPbrAnisotropic(mapIndex,')
+                .replace("baseTextureSize, ${filterArgument}, true);", "baseTextureSize, ${filterArgument}, false);")
+                .replace('''rtFetchAtlasSemanticTexel(
+        textureSampler, uv, atlas, baseTextureSize)''', '''texelFetch(vltEntityPbrMap(mapIndex),
+        rtAtlasSemanticTexel(uv, atlas, baseTextureSize, false), 0)''')
+        if ([entityFilter, entitySpecular].any { it.contains('textureSampler') }) {
+            throw new GradleException("Entity PBR integration could not adapt the texture sampling in ${mipmap}")
+        }
+
+        def guard = '#define DIRT_RT_RAYTRACE_SCENE_GLSL'
+        def extraParameters = modern ? ', ivec2 baseSize, RtTextureFilter baseFilter' : ''
+        def mapFilter = modern ? '''
+        RtTextureFilter mapFilter = all(equal(size, baseSize)) ? baseFilter :
+            rtPrepareTextureFilter(size, atlas, footprint, false);''' : ''
+        def mapFilterArgument = modern ? 'mapFilter' : 'footprint'
+        edit(scene, guard, guard + """
+
+#include "/lib/rt/vulkanite/entity_pbr.glsl"
+
+${entityFilter}
+
+${entitySpecular}
+
+void rtSampleEntityPbr(uint slot, vec2 uv, vec4 atlas, RtTextureFootprint footprint${extraParameters},
+        inout vec4 mappedNormal, inout vec4 specular) {
+    uvec2 maps = vltEntityPbrMapIndices(slot);
+    #if DEBUG_RT_FORCE_GEOMETRY_NORMAL == 0
+    if (maps.x != 0u) {
+        ivec2 size = textureSize(vltEntityPbrMap(maps.x), 0);${mapFilter}
+        mappedNormal = rtSampleEntityPbrAnisotropic(maps.x, uv, atlas, size, ${mapFilterArgument}, false);
+    }
+    #endif
+    if (maps.y != 0u) {
+        ivec2 size = textureSize(vltEntityPbrMap(maps.y), 0);${mapFilter}
+        specular = rtSampleEntityPbrSpecular(maps.y, uv, atlas, size, ${mapFilterArgument});
+    }
+}""")
+
+        def defaults = modern ? '''        specular = vec4(0.0, 0.04, 0.0, 1.0);
+        mappedNormal = vec4(0.5, 0.5, 1.0, 1.0);''' : '''        specularTex = vec4(0.0, 0.04, 0.0, 1.0);
+        normalTex = vec4(0.5, 0.5, 1.0, 1.0);'''
+        def sample = modern ? '''        rtSampleEntityPbr(uint(index), surface.uv, surface.atlas, footprint, size, filterValue,
+            mappedNormal, specular);''' : '''        rtSampleEntityPbr(textureIndex, uv, entityAtlas, footprint, normalTex, specularTex);'''
+        edit(scene, defaults, defaults + '\n' + sample)
+        files[properties] += '\nrt.entityPbr = true\n'
+        files[entityPbr] =
+                file('src/main/resources/assets/vulkanite/shaders/include/entity_pbr.glsl').getText('UTF-8')
+
+        writePack(files)
+    }
+}

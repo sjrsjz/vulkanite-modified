@@ -58,7 +58,8 @@ public class MixinIrisRenderingPipeline {
             textures.sort(Comparator.comparing(Map.Entry::getKey));
             var bindings = set.getPack().getBufferObjects().keySet().toIntArray();
             vulkanite$pipeline = new VulkanPipeline(context, Vulkanite.INSTANCE.getAccelerationManager(),
-                    passes, bindings, textures.stream().map(Map.Entry::getValue).toList(), rayTracing.usesTerrainLightBvh());
+                    passes, bindings, textures.stream().map(Map.Entry::getValue).toList(),
+                    rayTracing.usesTerrainLightBvh(), rayTracing.usesEntityPbr());
             EntityGeometryCollector.INSTANCE.setRayTracingActive(true);
             RaytracingPackState.setActive(true);
             LOGGER.info("Vulkanite native Vulkan pipeline initialized with {} ray passes and {} Iris SSBOs",

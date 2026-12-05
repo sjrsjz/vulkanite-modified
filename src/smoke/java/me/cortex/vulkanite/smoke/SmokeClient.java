@@ -14,13 +14,19 @@ import net.minecraft.world.level.levelgen.WorldOptions;
 import net.minecraft.world.level.levelgen.presets.WorldPresets;
 import org.slf4j.LoggerFactory;
 
-/** Automated test world, confined to build/smoke-client. */
+import java.nio.file.Files;
+import java.nio.file.Path;
+
+/** Automated test world in an isolated Gradle run directory. */
 public final class SmokeClient implements ClientModInitializer {
     private final boolean probe = Boolean.getBoolean("vulkanite.smokeProbe");
     private final boolean lightBvh = Boolean.getBoolean("vulkanite.lightBvhSmoke");
+    private final boolean entityPbr = Boolean.getBoolean("vulkanite.entityPbrSmoke");
     private int ticks;
     private int phase;
     private int lightStep;
+    private boolean entityFixturesPlaced;
+    private int nextEntityReadback;
     private java.util.concurrent.CompletableFuture<Void> reload;
     private ProbeReadback readback;
 
@@ -44,6 +50,15 @@ public final class SmokeClient implements ClientModInitializer {
             switch (phase) {
                 case 0 -> {
                     if (manager.getTerrainSectionCount() == 0) throw new AssertionError("No live terrain BLAS");
+                    if (entityPbr) {
+                        if (!entityFixturesPlaced) {
+                            placeEntityFixtures(client, 0);
+                            entityFixturesPlaced = true;
+                            ticks = 0;
+                            return;
+                        }
+                        if (!checkEntityPbr(true)) return;
+                    }
                     if (lightBvh) {
                         if (lightStep == 0) {
                             setLights(client, 0, true);
@@ -78,12 +93,17 @@ public final class SmokeClient implements ClientModInitializer {
                         return;
                     }
                     log("PASS: old terrain removed after teleport/unload");
+                    if (entityPbr) {
+                        placeEntityFixtures(client, 4096);
+                        Files.delete(Path.of("resourcepacks/Vulkanite-entity-pbr/assets/minecraft/textures/entity/armorstand/armorstand_s.png"));
+                    }
                     reload = client.reloadResourcePacks();
                 }
                 case 2 -> {
                     if (!reload.isDone()) return;
                     reload.join();
                     if (lightBvh) requireLights(lights, true);
+                    if (entityPbr && !checkEntityPbr(false)) return;
                     log("PASS: resource-pack reload");
                     if (!org.lwjgl.sdl.SDLVideo.SDL_SetWindowSize(client.getWindow().handle(), 800, 450)) {
                         throw new AssertionError("Could not resize the test window");
@@ -108,10 +128,12 @@ public final class SmokeClient implements ClientModInitializer {
                     if (manager.getTerrainSectionCount() == 0) throw new AssertionError("No terrain after re-enabling shaders");
                     if (lightBvh) requireLights(lights, true);
                     if (!checkRays(1234, 55, lights)) return;
+                    if (entityPbr && !checkEntityPbr(false)) return;
                     log("PASS: shader re-enable");
                     String pack = probe ? "native ray hit/miss through Iris compute" : "live Dirt RT";
-                    java.nio.file.Files.writeString(java.nio.file.Path.of("smoke-result.txt"),
-                            "PASS: " + pack + (lightBvh ? ", Light BVH" : "") + ", unload, reload, resize, disable/re-enable\n");
+                    Files.writeString(Path.of("smoke-result.txt"), "PASS: " + pack
+                            + (lightBvh ? ", Light BVH" : "") + (entityPbr ? ", entity LabPBR" : "")
+                            + ", unload, reload, resize, disable/re-enable\n");
                     client.stop();
                 }
             }
@@ -119,7 +141,7 @@ public final class SmokeClient implements ClientModInitializer {
         } catch (Exception | AssertionError e) {
             if (readback != null) readback.close();
             log("FAIL: " + e);
-            try { java.nio.file.Files.writeString(java.nio.file.Path.of("smoke-result.txt"), "FAIL: " + e); }
+            try { Files.writeString(Path.of("smoke-result.txt"), "FAIL: " + e); }
             catch (java.io.IOException ignored) {}
             client.stop();
             throw new IllegalStateException("Vulkanite smoke test failed", e);
@@ -140,6 +162,37 @@ public final class SmokeClient implements ClientModInitializer {
         command(client, "fill " + (x + 1) + " 7 1 " + (x + 4) + " 7 4 " + block);
         command(client, "setblock " + (x - 4) + " 7 1 " + block);
         if (present) command(client, "tp @p " + (x + 9.5) + " 4 2.5 90 30");
+    }
+
+    private static void placeEntityFixtures(Minecraft client, int x) {
+        command(client, "setblock " + (x + 4) + " 99 0 stone");
+        command(client, "summon armor_stand " + (x + 0.5) + " 100 0.5 {ShowArms:1b,NoGravity:1b}");
+        command(client, "summon cow " + (x + 1.0) + " 100 2.0 {NoAI:1b,NoGravity:1b,Silent:1b}");
+        command(client, "tp @p " + (x + 4.5) + " 100 0.5 90 6");
+    }
+
+    private boolean checkEntityPbr(boolean expectSpecular) {
+        if (readback == null) {
+            if (ticks < nextEntityReadback) return false;
+            readback = new ProbeReadback(Integer.getInteger("vulkanite.entityPbrProbeBinding"));
+            return false;
+        }
+        Integer markers = readback.entityPbrMarkers();
+        if (markers == null) return false;
+        readback.close();
+        readback = null;
+        int expected = expectSpecular ? 3 : 6;
+        if ((markers & expected) != expected) {
+            if (ticks > 360) {
+                throw new AssertionError("Dirt RT entity PBR markers " + markers + ", expected " + expected);
+            }
+            nextEntityReadback = ticks + 20;
+            return false;
+        }
+        nextEntityReadback = 0;
+        log(expectSpecular ? "PASS: entity hits sampled LabPBR normal/specular and default materials"
+                : "PASS: entity hits sampled the retained normal and the missing-specular default");
+        return true;
     }
 
     private boolean checkRays(int oldRay, int newRay, int expectedLights) {

@@ -4,6 +4,7 @@ import com.mojang.renderpearl.api.textures.GpuTextureView;
 import com.mojang.renderpearl.backend.vulkan.VulkanGpuBuffer;
 import com.mojang.renderpearl.backend.vulkan.VulkanGpuSampler;
 import com.mojang.renderpearl.backend.vulkan.VulkanGpuTextureView;
+import it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap;
 import me.cortex.vulkanite.acceleration.AccelerationManager;
 import me.cortex.vulkanite.acceleration.TerrainLightBvh;
 import me.cortex.vulkanite.client.rendering.entity.EntityTextureRegistry;
@@ -41,18 +42,23 @@ import org.lwjgl.system.MemoryUtil;
 import org.lwjgl.vulkan.VkClearColorValue;
 import org.lwjgl.vulkan.VkImageMemoryBarrier;
 import org.lwjgl.vulkan.VkImageSubresourceRange;
+import org.lwjgl.vulkan.VkPhysicalDeviceDescriptorIndexingProperties;
+import org.lwjgl.vulkan.VkPhysicalDeviceProperties2;
 
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 
+import static java.lang.Integer.toUnsignedLong;
 import static org.lwjgl.system.MemoryStack.stackPush;
 import static org.lwjgl.util.vma.Vma.VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT;
 import static org.lwjgl.vulkan.KHRAccelerationStructure.VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
 import static org.lwjgl.vulkan.KHRRayTracingPipeline.*;
 import static org.lwjgl.vulkan.KHRSynchronization2.*;
 import static org.lwjgl.vulkan.VK10.*;
+import static org.lwjgl.vulkan.VK11.vkGetPhysicalDeviceProperties2;
+import static org.lwjgl.vulkan.VK12.VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT;
 
 /** Records ray tracing in Iris's Vulkan frame using RenderPearl-owned pack resources. */
 public final class VulkanPipeline implements AutoCloseable {
@@ -60,6 +66,9 @@ public final class VulkanPipeline implements AutoCloseable {
             | VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR | VK_SHADER_STAGE_MISS_BIT_KHR
             | VK_SHADER_STAGE_INTERSECTION_BIT_KHR | VK_SHADER_STAGE_CALLABLE_BIT_KHR;
     private static final int UNIFORM_BYTES = 256;
+    private static final int ENTITY_PBR_IMAGES = 8;
+    private static final int ENTITY_PBR_SAMPLER = 9;
+    private static final int ENTITY_PBR_INDICES = 10;
 
     private final VContext context;
     private final AccelerationManager scene;
@@ -70,6 +79,7 @@ public final class VulkanPipeline implements AutoCloseable {
     private final ArrayDeque<FrameBindings> availableFrames = new ArrayDeque<>();
     private final VRaytracePipeline[] pipelines;
     private final TerrainLightBvh terrainLights;
+    private final int entityPbrCapacity;
     private VDescriptorSetLayout commonLayout;
     private VDescriptorSetLayout textureLayout;
     private VDescriptorSetLayout storageLayout;
@@ -81,12 +91,13 @@ public final class VulkanPipeline implements AutoCloseable {
     private int frameId;
 
     public VulkanPipeline(VContext context, AccelerationManager scene, RaytracingShaderSet[] passes,
-            int[] bufferBindings, List<TextureAccess> customTextures, boolean usesTerrainLights) {
+            int[] bufferBindings, List<TextureAccess> customTextures, boolean usesTerrainLights, boolean usesEntityPbr) {
         this.context = context;
         this.scene = scene;
         this.passes = passes;
         this.bufferBindings = bufferBindings;
         this.pipelines = new VRaytracePipeline[passes.length];
+        entityPbrCapacity = usesEntityPbr ? entityPbrCapacity(customTextures.size(), usesTerrainLights) : 0;
         terrainLights = usesTerrainLights ? new TerrainLightBvh(context) : null;
         try {
             for (var texture : customTextures) this.customTextures.add(new CustomTexture(texture));
@@ -152,6 +163,12 @@ public final class VulkanPipeline implements AutoCloseable {
                 .binding(5, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, RT_STAGES)
                 .binding(6, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, EntityTextureRegistry.CAPACITY, RT_STAGES);
         if (terrainLights != null) common.binding(TerrainLightBvh.BINDING, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, RT_STAGES);
+        if (entityPbrCapacity != 0) {
+            common.binding(ENTITY_PBR_IMAGES, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, entityPbrCapacity, VK_SHADER_STAGE_RAYGEN_BIT_KHR)
+                    .setBindingFlags(ENTITY_PBR_IMAGES, VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT)
+                    .binding(ENTITY_PBR_SAMPLER, VK_DESCRIPTOR_TYPE_SAMPLER, VK_SHADER_STAGE_RAYGEN_BIT_KHR)
+                    .binding(ENTITY_PBR_INDICES, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_SHADER_STAGE_RAYGEN_BIT_KHR);
+        }
         commonLayout = common.build(context);
         var textures = new DescriptorSetLayoutBuilder();
         for (int i = 0; i < customTextures.size(); i++) {
@@ -161,6 +178,37 @@ public final class VulkanPipeline implements AutoCloseable {
         var storage = new DescriptorSetLayoutBuilder();
         for (int binding : bufferBindings) storage.binding(binding, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, RT_STAGES);
         storageLayout = storage.build(context);
+    }
+
+    private int entityPbrCapacity(int customTextures, boolean usesTerrainLights) {
+        int sampledImages = EntityTextureRegistry.CAPACITY + 3 + customTextures;
+        int storageBuffers = bufferBindings.length + 2 + (usesTerrainLights ? 1 : 0);
+        try (var stack = stackPush()) {
+            var indexing = VkPhysicalDeviceDescriptorIndexingProperties.calloc(stack).sType$Default();
+            var properties = VkPhysicalDeviceProperties2.calloc(stack).sType$Default().pNext(indexing);
+            vkGetPhysicalDeviceProperties2(context.device.getPhysicalDevice(), properties);
+            var limits = properties.properties().limits();
+            long imageLimit = Math.min(toUnsignedLong(limits.maxPerStageDescriptorSampledImages()),
+                    toUnsignedLong(limits.maxDescriptorSetSampledImages()));
+            long samplerLimit = Math.min(toUnsignedLong(limits.maxPerStageDescriptorSamplers()),
+                    toUnsignedLong(limits.maxDescriptorSetSamplers()));
+            long storageLimit = Math.min(toUnsignedLong(limits.maxPerStageDescriptorStorageBuffers()),
+                    toUnsignedLong(limits.maxDescriptorSetStorageBuffers()));
+            long allStorageLimit = Math.min(
+                    Math.max(toUnsignedLong(limits.maxPerStageDescriptorStorageBuffers()),
+                            toUnsignedLong(indexing.maxPerStageDescriptorUpdateAfterBindStorageBuffers())),
+                    Math.max(toUnsignedLong(limits.maxDescriptorSetStorageBuffers()),
+                            toUnsignedLong(indexing.maxDescriptorSetUpdateAfterBindStorageBuffers())));
+            int resources = sampledImages + storageBuffers + 1; // Includes the camera UBO.
+            int geometry = context.properties.geometryCapacity;
+            long remaining = Math.min(imageLimit - sampledImages, toUnsignedLong(limits.maxPerStageResources()) - resources);
+            remaining = Math.min(remaining, toUnsignedLong(indexing.maxPerStageUpdateAfterBindResources()) - resources - geometry);
+            if (remaining <= 0 || samplerLimit < sampledImages + 1
+                    || storageLimit < storageBuffers || allStorageLimit < storageBuffers + geometry) {
+                throw new IllegalStateException("Insufficient Vulkan descriptors for the shaderpack's rt.entityPbr feature");
+            }
+            return (int) Math.min(EntityTextureRegistry.CAPACITY * 2L, remaining);
+        }
     }
 
     private void createFallbacks() {
@@ -222,16 +270,18 @@ public final class VulkanPipeline implements AutoCloseable {
         VDescriptorPool textures;
         VDescriptorPool storage;
         VBuffer uniforms;
+        EntityPbrBindings entityPbr;
 
         FrameBindings() {
             try {
-                common = new VDescriptorPool(context, 0, 1, EntityTextureRegistry.CAPACITY, commonLayout.types);
+                common = new VDescriptorPool(context, 0, 1, commonLayout);
                 common.allocateSets(commonLayout);
-                textures = new VDescriptorPool(context, 0, 1, textureLayout.types);
+                textures = new VDescriptorPool(context, 0, 1, textureLayout);
                 textures.allocateSets(textureLayout);
-                storage = new VDescriptorPool(context, 0, 1, storageLayout.types);
+                storage = new VDescriptorPool(context, 0, 1, storageLayout);
                 storage.allocateSets(storageLayout);
                 uniforms = hostBuffer(UNIFORM_BYTES, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
+                if (entityPbrCapacity != 0) entityPbr = new EntityPbrBindings();
             } catch (RuntimeException | Error failure) {
                 free();
                 throw failure;
@@ -243,6 +293,54 @@ public final class VulkanPipeline implements AutoCloseable {
             if (textures != null) textures.free();
             if (storage != null) storage.free();
             if (uniforms != null) uniforms.free();
+            if (entityPbr != null) entityPbr.indices.free();
+        }
+    }
+
+    /** Resolves the current texture slots and owns their per-submission lookup buffer. */
+    private final class EntityPbrBindings {
+        private final long[] views = new long[entityPbrCapacity];
+        private final Long2IntOpenHashMap viewIndices = new Long2IntOpenHashMap();
+        private final int[] slots = new int[EntityTextureRegistry.CAPACITY];
+        private final VBuffer indices = hostBuffer((long) slots.length * Integer.BYTES, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+
+        void begin() {
+            viewIndices.clear();
+            Arrays.fill(slots, 0);
+        }
+
+        void add(int slot, AbstractTexture baseTexture) {
+            var manager = PBRTextureManager.INSTANCE;
+            var holder = manager.getOrLoadHolder(baseTexture.getTexture());
+            var fallback = manager.getDefaultHolder();
+            int normal = append(holder.normalTexture(), fallback.normalTexture());
+            int specular = append(holder.specularTexture(), fallback.specularTexture());
+            slots[slot] = normal | (specular << 16);
+        }
+
+        private int append(AbstractTexture texture, AbstractTexture fallback) {
+            if (texture == fallback) return 0;
+            long view = textureView(texture.getTextureView());
+            int existing = viewIndices.get(view);
+            if (existing != 0) return existing;
+            int index = viewIndices.size();
+            if (index == entityPbrCapacity) return 0;
+            views[index] = view;
+            viewIndices.put(view, index + 1);
+            return index + 1;
+        }
+
+        void bind(DescriptorUpdateBuilder descriptors) {
+            long address = indices.map();
+            try {
+                MemoryUtil.memIntBuffer(address, slots.length).put(slots);
+                indices.flush();
+            } finally {
+                indices.unmap();
+            }
+            descriptors.sampledImageViews(ENTITY_PBR_IMAGES, views, viewIndices.size())
+                    .sampler(ENTITY_PBR_SAMPLER, atlasSampler.sampler)
+                    .buffer(ENTITY_PBR_INDICES, indices);
         }
     }
 
@@ -255,14 +353,18 @@ public final class VulkanPipeline implements AutoCloseable {
 
         long[] entities = new long[EntityTextureRegistry.CAPACITY];
         Arrays.fill(entities, fallbackView.view);
+        var entityPbr = frame.entityPbr;
+        if (entityPbr != null) entityPbr.begin();
         var registry = EntityTextureRegistry.INSTANCE;
         for (int i = 0; i < registry.size(); i++) {
             var texture = textureManager.getTexture(registry.get(i));
             entities[i] = textureView(texture.getTextureView());
+            if (entityPbr != null && registry.isUsedThisFrame(i)) entityPbr.add(i, texture);
         }
 
         var motion = scene.getEntityMotionBuffer();
-        try (var descriptors = new DescriptorUpdateBuilder(context, lightBuffer == null ? 7 : 8)) {
+        int descriptorWrites = 7 + (lightBuffer == null ? 0 : 1) + (entityPbr == null ? 0 : 3);
+        try (var descriptors = new DescriptorUpdateBuilder(context, descriptorWrites)) {
             descriptors.set(frame.common.get(0)).uniform(0, frame.uniforms).acceleration(1, tlas)
                     .buffer(2, motion == null ? fallbackMotion : motion)
                     .sampledImage(3, atlasView, atlasSampler.sampler)
@@ -270,6 +372,7 @@ public final class VulkanPipeline implements AutoCloseable {
                     .sampledImage(5, specularView, atlasSampler.sampler)
                     .sampledImages(6, entities, atlasSampler.sampler);
             if (lightBuffer != null) descriptors.buffer(TerrainLightBvh.BINDING, lightBuffer);
+            if (entityPbr != null) entityPbr.bind(descriptors);
             descriptors.apply();
         }
 

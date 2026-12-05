@@ -30,13 +30,17 @@ dependencies {
 }
 
 apply from: 'gradle/dirt-rt-light-bvh.gradle'
+apply from: 'gradle/dirt-rt-entity-pbr.gradle'
 
 // Opt-in, isolated end-to-end test mod. It is never included in the release jar.
 if (providers.gradleProperty('smokeTest').isPresent()) {
     def lightBvhSmoke = providers.gradleProperty('lightBvhSmoke').isPresent()
+    def entityPbrSmoke = providers.gradleProperty('entityPbrSmoke').isPresent()
     def selectedPack = providers.gradleProperty('shaderpack')
-    def smokeDirectory = lightBvhSmoke ? 'build/smoke-light-bvh-client' : 'build/smoke-client'
+    def smokeDirectory = entityPbrSmoke ? 'build/smoke-entity-pbr-client' :
+            (lightBvhSmoke ? 'build/smoke-light-bvh-client' : 'build/smoke-client')
     def dirtLightProbeBinding = file("${smokeDirectory}/dirt-light-probe-binding.txt")
+    def entityPbrProbeBinding = file("${smokeDirectory}/entity-pbr-probe-binding.txt")
     sourceSets {
         smoke {
             compileClasspath += sourceSets.main.output + sourceSets.main.compileClasspath
@@ -56,18 +60,22 @@ if (providers.gradleProperty('smokeTest').isPresent()) {
                 vmArgs '--enable-native-access=ALL-UNNAMED', '-Dmixin.debug.verify=true'
                 if (!selectedPack.isPresent()) vmArg '-Dvulkanite.smokeProbe=true'
                 if (lightBvhSmoke) vmArg '-Dvulkanite.lightBvhSmoke=true'
+                if (entityPbrSmoke) vmArg '-Dvulkanite.entityPbrSmoke=true'
                 programArgs '--graphicsBackend', 'vulkan', '--width', '640', '--height', '360', '--username', 'VulkaniteSmoke'
             }
         }
     }
     tasks.register('prepareSmokeClient') {
         if (lightBvhSmoke && selectedPack.isPresent()) dependsOn 'prepareDirtRtLightBvh'
+        if (entityPbrSmoke) dependsOn 'prepareDirtRtEntityPbr'
         doLast {
             def testDir = file(smokeDirectory)
             new File(testDir, 'config').mkdirs()
-            def packName = selectedPack.isPresent() ? (lightBvhSmoke ? 'Dirt RT Light BVH' : 'Dirt RT') : 'Vulkanite probe'
+            def packName = entityPbrSmoke ? 'Dirt RT Entity PBR' :
+                    (selectedPack.isPresent() ? (lightBvhSmoke ? 'Dirt RT Light BVH' : 'Dirt RT') : 'Vulkanite probe')
             new File(testDir, 'config/iris.properties').text = "enableShaders=true\nshaderPack=${packName}\n"
             def options = 'renderDistance:4\nsimulationDistance:5\nmaxFps:120\nenableVsync:false\npauseOnLostFocus:false\n'
+            def resources = []
             if (lightBvhSmoke) {
                 def fixture = new File(testDir, 'resourcepacks/Vulkanite-emission')
                 def textures = new File(fixture, 'assets/minecraft/textures/block')
@@ -78,12 +86,28 @@ if (providers.gradleProperty('smokeTest').isPresent()) {
                     for (int x = 0; x < 16; x++) pixels.setRGB(x, y, (128 << 24) | (10 << 8))
                 }
                 javax.imageio.ImageIO.write(pixels, 'png', new File(textures, 'glowstone_s.png'))
-                options += 'resourcePacks:["file/Vulkanite-emission"]\n'
+                resources.add('file/Vulkanite-emission')
             }
+            if (entityPbrSmoke) {
+                def fixture = new File(testDir, 'resourcepacks/Vulkanite-entity-pbr')
+                def textures = new File(fixture, 'assets/minecraft/textures/entity/armorstand')
+                textures.mkdirs()
+                new File(fixture, 'pack.mcmeta').text = '{"pack":{"description":"Vulkanite entity LabPBR test","min_format":[97,1],"max_format":[97,1]}}'
+                [n: 0xff9966ff, s: 0x77bf3342].each { map, argb ->
+                    int size = map == 'n' ? 128 : 64
+                    def pixels = new java.awt.image.BufferedImage(size, size, java.awt.image.BufferedImage.TYPE_INT_ARGB)
+                    for (int y = 0; y < size; y++) {
+                        for (int x = 0; x < size; x++) pixels.setRGB(x, y, argb as int)
+                    }
+                    javax.imageio.ImageIO.write(pixels, 'png', new File(textures, "armorstand_${map}.png"))
+                }
+                resources.add('file/Vulkanite-entity-pbr')
+            }
+            if (!resources.isEmpty()) options += "resourcePacks:${groovy.json.JsonOutput.toJson(resources)}\n"
             new File(testDir, 'options.txt').text = options
             new File(testDir, 'smoke-result.txt').delete()
-            def packDir = lightBvhSmoke && selectedPack.isPresent()
-                    ? layout.buildDirectory.dir('shaderpacks/Dirt RT Light BVH').get().asFile
+            def packDir = entityPbrSmoke || (lightBvhSmoke && selectedPack.isPresent())
+                    ? layout.buildDirectory.dir("shaderpacks/${packName}").get().asFile
                     : file(selectedPack.getOrElse('src/smoke/shaderpack'))
             if (!new File(packDir, 'shaders').isDirectory()) {
                 throw new GradleException("Missing shaderpack shaders directory at ${packDir}")
@@ -92,6 +116,17 @@ if (providers.gradleProperty('smokeTest').isPresent()) {
             project.sync { copy ->
                 copy.from new File(packDir, 'shaders')
                 copy.into packShaders
+            }
+            def allocateProbeBinding = {
+                def properties = new File(packShaders, 'shaders.properties')
+                def usedBindings = (properties.getText('UTF-8') =~ /(?m)^[ \t]*bufferObject\.(\d+)[ \t]*=/)
+                        .collect { match -> match[1] as int }
+                def binding = (12..0).find { !usedBindings.contains(it) }
+                if (binding == null) {
+                    throw new GradleException('Dirt RT smoke readback requires a free Iris SSBO binding')
+                }
+                properties.append("\nbufferObject.${binding} = 16\n", 'UTF-8')
+                return binding
             }
             if (!selectedPack.isPresent()) {
                 // Iris resolves includes before it evaluates shader macros.
@@ -109,22 +144,15 @@ if (providers.gradleProperty('smokeTest').isPresent()) {
                 }
             } else if (lightBvhSmoke) {
                 // Only the smoke-test copy records successful visibility and emission evaluation.
-                def properties = new File(packShaders, 'shaders.properties')
-                def usedBindings = (properties.getText('UTF-8') =~ /(?m)^[ \t]*bufferObject\.(\d+)[ \t]*=/)
-                        .collect { match -> match[1] as int }
-                def binding = (12..0).find { !usedBindings.contains(it) }
-                if (binding == null) {
-                    throw new GradleException('Dirt RT smoke readback requires a free Iris SSBO binding')
-                }
-                properties.append("\nbufferObject.${binding} = 16\n", 'UTF-8')
+                def binding = allocateProbeBinding()
                 dirtLightProbeBinding.text = binding.toString()
                 def lighting = new File(packShaders, 'lib/rt/vulkanite/terrain_lights.glsl')
                 def source = lighting.getText('UTF-8').replace('\r\n', '\n')
                 def include = '#include "/lib/rt/vulkanite/light_bvh.glsl"'
                 boolean integrated = source.contains('bool sampleDirectTerrainLight(')
-                def pdfAssignment = integrated ? '    pdf = light.pdf;' : '    pdf = chosen.pdf;'
+                def evaluatedLight = integrated ? '    radiance = emission * transmittance;' : '    pdf = chosen.pdf;'
                 def radiance = integrated ? 'radiance' : 'Li'
-                if (!source.contains(include) || !source.contains(pdfAssignment)) {
+                if (!source.contains(include) || !source.contains(evaluatedLight)) {
                     throw new GradleException('Dirt RT smoke readback could not locate terrain light evaluation')
                 }
                 source = source.replace(include, include + """
@@ -132,13 +160,47 @@ if (providers.gradleProperty('smokeTest').isPresent()) {
 layout(std430, set = 3, binding = ${binding}) buffer VltNeeSmoke {
     uint marker;
 } vltNeeSmoke;""")
-                        .replace(pdfAssignment, pdfAssignment + """
+                        .replace(evaluatedLight, evaluatedLight + """
 
     if ((gl_LaunchIDEXT.x & 15u) == 0u && (gl_LaunchIDEXT.y & 15u) == 0u
             && any(greaterThan(${radiance}, vec3(0.0))) && !any(isnan(${radiance})) && !any(isinf(${radiance}))) {
         atomicOr(vltNeeSmoke.marker, 0x4c494748u);
     }""")
                 lighting.setText(source, 'UTF-8')
+            }
+            if (entityPbrSmoke) {
+                def binding = allocateProbeBinding()
+                entityPbrProbeBinding.text = binding.toString()
+                def sampling = new File(packShaders, 'lib/rt/vulkanite/entity_pbr.glsl')
+                def source = sampling.getText('UTF-8').replace('\r\n', '\n')
+                def signature = 'void rtSampleEntityPbr('
+                if (!source.contains(signature)) {
+                    sampling = new File(packShaders, 'lib/rt/raytrace/scene.glsl')
+                    source = sampling.getText('UTF-8').replace('\r\n', '\n')
+                }
+                int start = source.indexOf(signature)
+                int end = start < 0 ? -1 : source.indexOf('\n}', start)
+                if (end < 0) {
+                    throw new GradleException('Dirt RT smoke readback could not locate entity PBR sampling')
+                }
+                def probe = """
+layout(std430, set = 3, binding = ${binding}) buffer VltEntityPbrSmoke {
+    uint markers;
+} vltEntityPbrSmoke;
+
+"""
+                def record = '''
+    if ((gl_LaunchIDEXT.x & 7u) == 0u && (gl_LaunchIDEXT.y & 7u) == 0u) {
+        bool fixtureNormal = maps.x != 0u && distance(mappedNormal, vec4(153, 102, 255, 255) / 255.0) < 0.01;
+        bool fixtureSpecular = maps.y != 0u && distance(specular, vec4(191, 51, 66, 119) / 255.0) < 0.01;
+        bool defaultSpecular = maps.y == 0u && specular == vec4(0.0, 0.04, 0.0, 1.0);
+        if (fixtureNormal && fixtureSpecular) atomicOr(vltEntityPbrSmoke.markers, 1u);
+        if (maps.x == 0u && mappedNormal == vec4(0.5, 0.5, 1.0, 1.0) && defaultSpecular)
+            atomicOr(vltEntityPbrSmoke.markers, 2u);
+        if (fixtureNormal && defaultSpecular) atomicOr(vltEntityPbrSmoke.markers, 4u);
+    }'''
+                sampling.setText(source.substring(0, start) + probe + source.substring(start, end) +
+                        record + source.substring(end), 'UTF-8')
             }
         }
     }
@@ -150,6 +212,9 @@ layout(std430, set = 3, binding = ${binding}) buffer VltNeeSmoke {
         doFirst {
             if (lightBvhSmoke && selectedPack.isPresent()) {
                 systemProperty 'vulkanite.dirtLightProbeBinding', dirtLightProbeBinding.text.trim()
+            }
+            if (entityPbrSmoke) {
+                systemProperty 'vulkanite.entityPbrProbeBinding', entityPbrProbeBinding.text.trim()
             }
             def lines = file('.gradle/loom-cache/launch.cfg').readLines()
             if (providers.gradleProperty('assetsDir').isPresent()) {

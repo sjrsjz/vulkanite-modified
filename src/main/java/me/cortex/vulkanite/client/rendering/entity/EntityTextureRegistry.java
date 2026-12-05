@@ -53,6 +53,10 @@ public final class EntityTextureRegistry {
         if (index >= 0 && index < textures.size()) lastSeen[index] = frame;
     }
 
+    public synchronized boolean isUsedThisFrame(int index) {
+        return index >= 0 && index < textures.size() && lastSeen[index] == frame;
+    }
+
     public synchronized Identifier get(int index) {
         return index >= 0 && index < textures.size() ? textures.get(index) : null;
     }

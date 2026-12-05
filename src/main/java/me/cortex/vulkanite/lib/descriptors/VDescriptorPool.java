@@ -8,6 +8,7 @@ import org.lwjgl.vulkan.VkDescriptorSetAllocateInfo;
 import org.lwjgl.vulkan.VkDescriptorSetVariableDescriptorCountAllocateInfo;
 
 import java.nio.LongBuffer;
+import java.util.Map;
 
 import static me.cortex.vulkanite.lib.other.VUtil._CHECK_;
 import static org.lwjgl.system.MemoryStack.stackPush;
@@ -19,33 +20,19 @@ public class VDescriptorPool extends TrackedResourceObject {
 
     private final long[] sets;
 
-    public VDescriptorPool(VContext ctx, int flags, int numSets, int... types) {
-        this.ctx = ctx;
-        this.sets = new long[numSets];
-
-        try (var stack = stackPush()) {
-            var sizes = VkDescriptorPoolSize.calloc(types.length, stack);
-            for (int i = 0; i < types.length; i++) {
-                sizes.get(i).type(types[i]).descriptorCount(numSets);
-            }
-            LongBuffer pPool = stack.mallocLong(1);
-            _CHECK_(vkCreateDescriptorPool(ctx.device, VkDescriptorPoolCreateInfo.calloc(stack)
-                    .sType$Default()
-                    .flags(flags)
-                    .maxSets(numSets)
-                    .pPoolSizes(sizes), null, pPool));
-            pool = pPool.get(0);
-        }
+    public VDescriptorPool(VContext ctx, int flags, int numSets, VDescriptorSetLayout layout) {
+        this(ctx, flags, numSets, layout.descriptorCounts);
     }
 
-    public VDescriptorPool(VContext ctx, int flags, int numSets, int countPerType, int... types) {
+    public VDescriptorPool(VContext ctx, int flags, int numSets, Map<Integer, Integer> descriptorCounts) {
         this.ctx = ctx;
         this.sets = new long[numSets];
 
         try (var stack = stackPush()) {
-            var sizes = VkDescriptorPoolSize.calloc(types.length, stack);
-            for (int i = 0; i < types.length; i++) {
-                sizes.get(i).type(types[i]).descriptorCount(numSets * countPerType);
+            var sizes = VkDescriptorPoolSize.calloc(descriptorCounts.size(), stack);
+            int i = 0;
+            for (var entry : descriptorCounts.entrySet()) {
+                sizes.get(i++).type(entry.getKey()).descriptorCount(numSets * entry.getValue());
             }
             LongBuffer pPool = stack.mallocLong(1);
             _CHECK_(vkCreateDescriptorPool(ctx.device, VkDescriptorPoolCreateInfo.calloc(stack)

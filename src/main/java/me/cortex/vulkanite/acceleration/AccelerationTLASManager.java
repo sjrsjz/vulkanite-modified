@@ -129,7 +129,7 @@ final class AccelerationTLASManager implements AutoCloseable {
         if (required > limit) throw new IllegalStateException("Vulkanite geometry descriptor capacity exhausted (" + limit + ")");
         int capacity = Math.min(limit, Math.max(32, Integer.highestOneBit(required - 1) << 1));
         var pool = new VDescriptorPool(context, VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT,
-                1, capacity, geometryLayout.types);
+                1, Map.of(VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, capacity));
         try {
             pool.allocateSets(geometryLayout, capacity);
             if (geometryPool != null) {

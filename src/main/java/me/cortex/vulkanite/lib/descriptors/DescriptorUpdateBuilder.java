@@ -88,6 +88,22 @@ public final class DescriptorUpdateBuilder implements AutoCloseable {
         return this;
     }
 
+    public DescriptorUpdateBuilder sampledImageViews(int binding, long[] views, int count) {
+        if (count == 0) return this;
+        var images = VkDescriptorImageInfo.calloc(count, stack);
+        for (int i = 0; i < count; i++) {
+            images.get(i).imageLayout(VK_IMAGE_LAYOUT_GENERAL).imageView(views[i]);
+        }
+        write(binding, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, count).pImageInfo(images);
+        return this;
+    }
+
+    public DescriptorUpdateBuilder sampler(int binding, long sampler) {
+        write(binding, VK_DESCRIPTOR_TYPE_SAMPLER, 1)
+                .pImageInfo(VkDescriptorImageInfo.calloc(1, stack).sampler(sampler));
+        return this;
+    }
+
     public void apply() {
         if (updates.position() != 0) vkUpdateDescriptorSets(context.device, updates.flip(), null);
     }
