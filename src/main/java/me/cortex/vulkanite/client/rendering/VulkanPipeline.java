@@ -6,6 +6,7 @@ import com.mojang.renderpearl.backend.vulkan.VulkanGpuSampler;
 import com.mojang.renderpearl.backend.vulkan.VulkanGpuTextureView;
 import it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap;
 import me.cortex.vulkanite.acceleration.AccelerationManager;
+import me.cortex.vulkanite.acceleration.DhScene;
 import me.cortex.vulkanite.acceleration.TerrainLightBvh;
 import me.cortex.vulkanite.client.rendering.entity.EntityTextureRegistry;
 import me.cortex.vulkanite.compat.RaytracingShaderSet;
@@ -79,6 +80,7 @@ public final class VulkanPipeline implements AutoCloseable {
     private final ArrayDeque<FrameBindings> availableFrames = new ArrayDeque<>();
     private final VRaytracePipeline[] pipelines;
     private final TerrainLightBvh terrainLights;
+    private final DhScene distantHorizons;
     private final int entityPbrCapacity;
     private VDescriptorSetLayout commonLayout;
     private VDescriptorSetLayout textureLayout;
@@ -91,12 +93,14 @@ public final class VulkanPipeline implements AutoCloseable {
     private int frameId;
 
     public VulkanPipeline(VContext context, AccelerationManager scene, RaytracingShaderSet[] passes,
-            int[] bufferBindings, List<TextureAccess> customTextures, boolean usesTerrainLights, boolean usesEntityPbr) {
+            int[] bufferBindings, List<TextureAccess> customTextures, boolean usesTerrainLights, boolean usesEntityPbr,
+            boolean usesDistantHorizons) {
         this.context = context;
         this.scene = scene;
         this.passes = passes;
         this.bufferBindings = bufferBindings;
         this.pipelines = new VRaytracePipeline[passes.length];
+        distantHorizons = usesDistantHorizons ? new DhScene(context) : null;
         entityPbrCapacity = usesEntityPbr ? entityPbrCapacity(customTextures.size(), usesTerrainLights) : 0;
         terrainLights = usesTerrainLights ? new TerrainLightBvh(context) : null;
         try {
@@ -109,6 +113,7 @@ public final class VulkanPipeline implements AutoCloseable {
                 passes[i].apply(builder);
                 pipelines[i] = builder.build(context, passes[i].maxDepth);
             }
+            if (distantHorizons != null) scene.attachDistantHorizons(distantHorizons);
             if (terrainLights != null) scene.attachTerrainLights(terrainLights);
         } catch (RuntimeException | Error failure) {
             close();
@@ -126,7 +131,7 @@ public final class VulkanPipeline implements AutoCloseable {
         var atlas = Minecraft.getInstance().getTextureManager().getTexture(TextureAtlas.LOCATION_BLOCKS);
         var pbr = PBRTextureManager.INSTANCE.getOrLoadHolder(atlas.getTexture());
         boolean terrainReady = terrainLights == null || terrainLights.prepareAtlas(atlas, pbr.specularTexture());
-        var tlas = scene.recordScene(command, terrainReady);
+        var tlas = scene.recordScene(command, terrainReady, camera);
         var lightBuffer = terrainLights == null ? null : terrainLights.record(command);
         var bindings = acquireBindings();
         updateUniforms(bindings.uniforms, camera);
@@ -169,6 +174,10 @@ public final class VulkanPipeline implements AutoCloseable {
                     .binding(ENTITY_PBR_SAMPLER, VK_DESCRIPTOR_TYPE_SAMPLER, VK_SHADER_STAGE_RAYGEN_BIT_KHR)
                     .binding(ENTITY_PBR_INDICES, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_SHADER_STAGE_RAYGEN_BIT_KHR);
         }
+        if (distantHorizons != null) {
+            common.binding(DhScene.COVERAGE, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, RT_STAGES)
+                    .binding(DhScene.TILES, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, RT_STAGES);
+        }
         commonLayout = common.build(context);
         var textures = new DescriptorSetLayoutBuilder();
         for (int i = 0; i < customTextures.size(); i++) {
@@ -182,7 +191,7 @@ public final class VulkanPipeline implements AutoCloseable {
 
     private int entityPbrCapacity(int customTextures, boolean usesTerrainLights) {
         int sampledImages = EntityTextureRegistry.CAPACITY + 3 + customTextures;
-        int storageBuffers = bufferBindings.length + 2 + (usesTerrainLights ? 1 : 0);
+        int storageBuffers = bufferBindings.length + 2 + (usesTerrainLights ? 1 : 0) + (distantHorizons == null ? 0 : 2);
         try (var stack = stackPush()) {
             var indexing = VkPhysicalDeviceDescriptorIndexingProperties.calloc(stack).sType$Default();
             var properties = VkPhysicalDeviceProperties2.calloc(stack).sType$Default().pNext(indexing);
@@ -363,7 +372,8 @@ public final class VulkanPipeline implements AutoCloseable {
         }
 
         var motion = scene.getEntityMotionBuffer();
-        int descriptorWrites = 7 + (lightBuffer == null ? 0 : 1) + (entityPbr == null ? 0 : 3);
+        int descriptorWrites = 7 + (lightBuffer == null ? 0 : 1) + (entityPbr == null ? 0 : 3)
+                + (distantHorizons == null ? 0 : 2);
         try (var descriptors = new DescriptorUpdateBuilder(context, descriptorWrites)) {
             descriptors.set(frame.common.get(0)).uniform(0, frame.uniforms).acceleration(1, tlas)
                     .buffer(2, motion == null ? fallbackMotion : motion)
@@ -372,6 +382,7 @@ public final class VulkanPipeline implements AutoCloseable {
                     .sampledImage(5, specularView, atlasSampler.sampler)
                     .sampledImages(6, entities, atlasSampler.sampler);
             if (lightBuffer != null) descriptors.buffer(TerrainLightBvh.BINDING, lightBuffer);
+            if (distantHorizons != null) distantHorizons.bind(descriptors);
             if (entityPbr != null) entityPbr.bind(descriptors);
             descriptors.apply();
         }
@@ -462,6 +473,9 @@ public final class VulkanPipeline implements AutoCloseable {
                 case "the_end" -> 2;
                 default -> 0;
             });
+            if (distantHorizons != null && net.irisshaders.iris.compat.dh.DHCompat.hasRenderingEnabled()) {
+                bytes.putFloat(140, net.irisshaders.iris.compat.dh.DHCompat.getFarPlane());
+            }
             buffer.flush();
         } finally {
             buffer.unmap();
@@ -476,6 +490,10 @@ public final class VulkanPipeline implements AutoCloseable {
     public void close() {
         if (closed) return;
         closed = true;
+        if (distantHorizons != null) {
+            scene.detachDistantHorizons(distantHorizons);
+            distantHorizons.clear();
+        }
         if (terrainLights != null) {
             scene.detachTerrainLights(terrainLights);
             terrainLights.close();

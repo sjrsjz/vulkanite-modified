@@ -15,6 +15,7 @@ public class MixinStandardMacros {
         var defines = new java.util.ArrayList<StringPair>();
         cir.getReturnValue().forEach(defines::add);
         defines.add(new StringPair("VULKANITE", "1"));
+        if (me.cortex.vulkanite.compat.dh.DhCompat.AVAILABLE) defines.add(new StringPair("VULKANITE_DH", "1"));
         cir.setReturnValue(com.google.common.collect.ImmutableList.copyOf(defines));
     }
 }

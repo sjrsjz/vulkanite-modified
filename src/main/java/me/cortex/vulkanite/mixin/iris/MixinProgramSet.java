@@ -36,6 +36,8 @@ public abstract class MixinProgramSet implements IGetRaytracingSource {
     private boolean terrainLightBvh;
     @Unique
     private boolean entityPbr;
+    @Unique
+    private boolean distantHorizons;
 
     @Inject(method = "<init>", at = @At("TAIL"))
     private void injectRTShaders(AbsolutePackPath directory, Function<AbsolutePackPath, String> sourceProvider,
@@ -78,6 +80,8 @@ public abstract class MixinProgramSet implements IGetRaytracingSource {
         if (!sourceList.isEmpty()) {
             Properties props = ((me.cortex.vulkanite.compat.RaytracingProperties) shaderProperties).getRaytracingProperties();
             terrainLightBvh = Boolean.parseBoolean(props.getProperty("rt.lightBvh", "false").trim());
+            distantHorizons = me.cortex.vulkanite.compat.dh.DhCompat.AVAILABLE
+                    && Boolean.parseBoolean(props.getProperty("rt.distantHorizons", "false").trim());
             entityPbr = Boolean.parseBoolean(props.getProperty("rt.entityPbr", "false").trim());
             int[] groups = me.cortex.vulkanite.compat.RaytracingSettings.groups(props, sourceList.size());
             for (int i = 0; i < sourceList.size(); i++) {
@@ -102,6 +106,11 @@ public abstract class MixinProgramSet implements IGetRaytracingSource {
     @Override
     public boolean usesTerrainLightBvh() {
         return terrainLightBvh;
+    }
+
+    @Override
+    public boolean usesDistantHorizons() {
+        return distantHorizons;
     }
 
     @Override

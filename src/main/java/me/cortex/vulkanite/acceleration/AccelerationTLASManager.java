@@ -1,5 +1,6 @@
 package me.cortex.vulkanite.acceleration;
 
+import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
 import me.cortex.vulkanite.lib.base.VContext;
 import me.cortex.vulkanite.lib.cmd.VCmdBuff;
 import me.cortex.vulkanite.lib.descriptors.DescriptorSetLayoutBuilder;
@@ -30,6 +31,7 @@ import static org.lwjgl.vulkan.VK10.*;
 import static org.lwjgl.vulkan.VK12.*;
 
 final class AccelerationTLASManager implements AutoCloseable {
+    private static final int LOD_INSTANCE_FLAG = 0x400000;
     private static final int ENTITY_INSTANCE_FLAG = 0x800000;
     private static final int RT_STAGES = VK_SHADER_STAGE_RAYGEN_BIT_KHR | VK_SHADER_STAGE_ANY_HIT_BIT_KHR
             | VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR | VK_SHADER_STAGE_MISS_BIT_KHR
@@ -37,6 +39,8 @@ final class AccelerationTLASManager implements AutoCloseable {
 
     private final VContext context;
     private final Map<RenderSection, Instance> terrain = new IdentityHashMap<>();
+    private final Map<Object, Instance> lods = new IdentityHashMap<>();
+    private boolean coverageDirty = true;
     private final BitSet geometrySlots = new BitSet();
     private final VDescriptorSetLayout geometryLayout;
     private VDescriptorPool geometryPool;
@@ -67,12 +71,60 @@ final class AccelerationTLASManager implements AutoCloseable {
         var instance = createInstance(mesh, section.getOriginX(), section.getOriginY(), section.getOriginZ());
         var previous = terrain.put(section, instance);
         if (previous != null) retire(previous);
+        else coverageDirty = true;
         return instance.slot();
     }
 
     void removeSection(RenderSection section) {
         var removed = terrain.remove(section);
-        if (removed != null) retire(removed);
+        if (removed != null) {
+            retire(removed);
+            coverageDirty = true;
+        }
+    }
+
+    int lodBytes(Object key) {
+        var current = lods.get(key);
+        return current == null ? 0 : Math.toIntExact(current.mesh().attributes().getFirst().size());
+    }
+
+    boolean hasLodCapacity() {
+        int limit = context.properties.geometryCapacity;
+        return geometrySlots.nextClearBit(0) < limit - Math.min(256, limit / 8);
+    }
+
+    void addLod(Object key, AccelerationBlasBuilder.Mesh mesh, int x, int y, int z) {
+        var old = lods.put(key, createInstance(mesh, x, y, z));
+        if (old != null) retire(old);
+    }
+
+    void retainLods(Set<?> active) {
+        lods.entrySet().removeIf(entry -> {
+            if (active.contains(entry.getKey())) return false;
+            retire(entry.getValue());
+            return true;
+        });
+    }
+
+    boolean coverageDirty() { return coverageDirty; }
+
+    void pendingChanged(RenderSection section) {
+        if (!terrain.containsKey(section)) coverageDirty = true;
+    }
+
+    LongOpenHashSet coverage(Set<RenderSection> pending) {
+        var columns = new LongOpenHashSet();
+        for (var section : terrain.keySet()) {
+            columns.add(DhCoverage.column(section.getOriginX() >> 4, section.getOriginZ() >> 4));
+        }
+        // A completed underground BLAS must not hide a surface that is still in the upload queue.
+        for (var section : pending) {
+            if (!terrain.containsKey(section)) {
+                columns.remove(DhCoverage.column(section.getOriginX() >> 4, section.getOriginZ() >> 4));
+            }
+        }
+        coverageDirty = false;
+        return columns;
     }
 
     void updateEntity(AccelerationBlasBuilder.Mesh mesh, VBuffer motion, float x, float y, float z) {
@@ -149,7 +201,7 @@ final class AccelerationTLASManager implements AutoCloseable {
     }
 
     VAccelerationStructure build(VCmdBuff command) {
-        int count = terrain.size() + (entity == null ? 0 : 1);
+        int count = terrain.size() + lods.size() + (entity == null ? 0 : 1);
         VAccelerationStructure result = null;
         try (var stack = stackPush()) {
             long dataAddress = count == 0 ? 0 : writeInstances(count);
@@ -202,6 +254,10 @@ final class AccelerationTLASManager implements AutoCloseable {
             for (var instance : terrain.values()) {
                 writeInstance(instances.get(), instance, matrix, transform, 0, 0);
             }
+            for (var instance : lods.values()) {
+                writeInstance(instances.get(), instance, matrix, transform, LOD_INSTANCE_FLAG,
+                        VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR);
+            }
             if (entity != null) {
                 writeInstance(instances.get(), entity, matrix, transform, ENTITY_INSTANCE_FLAG,
                         VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR);
@@ -215,7 +271,7 @@ final class AccelerationTLASManager implements AutoCloseable {
 
     private static void writeInstance(VkAccelerationStructureInstanceKHR out, Instance instance, Matrix4x3f matrix,
             java.nio.FloatBuffer transform, int customFlag, int instanceFlags) {
-        out.instanceCustomIndex(instance.slot() | customFlag).mask(0xff)
+        out.instanceCustomIndex(instance.slot() | customFlag).mask(customFlag == LOD_INSTANCE_FLAG ? 0x02 : 0xff)
                 .instanceShaderBindingTableRecordOffset(0).flags(instanceFlags)
                 .accelerationStructureReference(instance.mesh().structure().deviceAddress);
         out.transform().matrix(matrix.translation(instance.x(), instance.y(), instance.z()).getTransposed(transform));
@@ -224,6 +280,8 @@ final class AccelerationTLASManager implements AutoCloseable {
     void clear() {
         terrain.values().forEach(this::retire);
         terrain.clear();
+        coverageDirty = true;
+        retainLods(Set.of());
         clearEntity();
         if (activeTlas != null) {
             context.retire(activeTlas::free);
@@ -243,6 +301,11 @@ final class AccelerationTLASManager implements AutoCloseable {
     long getGeometrySet() { return geometryPool.get(0); }
     VDescriptorSetLayout getGeometryLayout() { return geometryLayout; }
     VBuffer getEntityMotionBuffer() { return entityMotion; }
+    int getLodCount() { return lods.size(); }
+    Set<SectionPos> getLodOrigins() {
+        return lods.values().stream().map(instance -> SectionPos.of((int) instance.x() >> 4,
+                (int) instance.y() >> 4, (int) instance.z() >> 4)).collect(Collectors.toUnmodifiableSet());
+    }
     int getTerrainSectionCount() { return terrain.size(); }
     Set<SectionPos> getTerrainSections() {
         return terrain.keySet().stream().map(RenderSection::getPosition).collect(Collectors.toUnmodifiableSet());

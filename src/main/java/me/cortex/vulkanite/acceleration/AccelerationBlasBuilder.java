@@ -26,7 +26,12 @@ final class AccelerationBlasBuilder {
         this.context = context;
     }
 
-    record Geometry(int quads, NativeBuffer positions, NativeBuffer attributes, int flags, boolean lightEligible) {
+    record Geometry(int quads, NativeBuffer positions, NativeBuffer attributes, int flags, boolean lightEligible,
+                    boolean fullPrecision) {
+        Geometry(int quads, NativeBuffer positions, NativeBuffer attributes, int flags, boolean lightEligible) {
+            this(quads, positions, attributes, flags, lightEligible, false);
+        }
+
         void free() {
             positions.free();
             attributes.free();
@@ -65,7 +70,8 @@ final class AccelerationBlasBuilder {
                 geometries.get(i).sType$Default().geometryType(VK_GEOMETRY_TYPE_TRIANGLES_KHR).flags(geometry.flags())
                         .geometry(data -> data.triangles(triangles -> triangles.sType$Default()
                                 .vertexData(address -> address.deviceAddress(positions.deviceAddress()))
-                                .vertexFormat(VK_FORMAT_R16G16B16A16_SFLOAT).vertexStride(8)
+                                .vertexFormat(geometry.fullPrecision() ? VK_FORMAT_R32G32B32_SFLOAT : VK_FORMAT_R16G16B16A16_SFLOAT)
+                                .vertexStride(geometry.fullPrecision() ? 12 : 8)
                                 .maxVertex(geometry.quads() * 4 - 1)
                                 .indexData(address -> address.deviceAddress(indices))
                                 .indexType(SharedQuadVkIndexBuffer.TYPE)));

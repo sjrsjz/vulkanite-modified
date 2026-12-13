@@ -7,6 +7,10 @@ version = project.mod_version
 group = project.maven_group
 
 repositories {
+    exclusiveContent {
+        forRepository { maven { url = 'https://api.modrinth.com/maven' } }
+        filter { includeModule 'maven.modrinth', 'distanthorizons' }
+    }
     maven {
         url = "https://maven.caffeinemc.net/releases"
         content { includeGroup 'net.caffeinemc' }
@@ -17,29 +21,44 @@ repositories {
 def irisJar = providers.gradleProperty('irisJar')
         .orElse('../iris/build/libs/iris-fabric-1.12.1-snapshot+mc26.3-local.jar')
 
+// DH internals are version-specific. Never bundle the optional mod or load it in ordinary runs.
+def dhJar = file(providers.gradleProperty('dhJar').getOrElse('../tools/DistantHorizons-3.4.1-26.3-fabric-neoforge.jar'))
+def dhDependency = dhJar.exists() ? files(dhJar) : 'maven.modrinth:distanthorizons:IhoXrCRh'
+def dhSmoke = providers.gradleProperty('smokeTest').isPresent() && providers.gradleProperty('dhSmoke').isPresent()
+
 dependencies {
+    compileOnly dhDependency
+    if (dhSmoke) runtimeOnly dhDependency
     testImplementation 'junit:junit:4.13.2'
     // To change the versions see the gradle.properties file
     minecraft "com.mojang:minecraft:${project.minecraft_version}"
     implementation "net.fabricmc:fabric-loader:${project.loader_version}"
-    // Fabric API - use full bundle
-    implementation "net.fabricmc.fabric-api:fabric-api:${project.fabric_version}"
+    // DH 3.4.1 ships its own newer Fabric API. Avoid duplicate API classes on Loom's classpath.
+    def fabricApi = "net.fabricmc.fabric-api:fabric-api:$project.fabric_version"
+    if (dhSmoke) compileOnly fabricApi
+    else implementation fabricApi
 
-    implementation 'net.caffeinemc:sodium-fabric:0.9.3-beta.5+mc26.3'
+    implementation('net.caffeinemc:sodium-fabric:0.9.3-beta.5+mc26.3') {
+        if (dhSmoke) exclude group: 'net.fabricmc.fabric-api'
+    }
     implementation files(irisJar)
 }
 
 apply from: 'gradle/dirt-rt-light-bvh.gradle'
 apply from: 'gradle/dirt-rt-entity-pbr.gradle'
+apply from: 'gradle/dirt-rt-dh.gradle'
 
 // Opt-in, isolated end-to-end test mod. It is never included in the release jar.
 if (providers.gradleProperty('smokeTest').isPresent()) {
+    def dhStress = dhSmoke && providers.gradleProperty('dhSmoke').get() == 'stress'
+    def dhOff = dhSmoke && providers.gradleProperty('dhSmoke').get() == 'off'
     def lightBvhSmoke = providers.gradleProperty('lightBvhSmoke').isPresent()
     def entityPbrSmoke = providers.gradleProperty('entityPbrSmoke').isPresent()
     def selectedPack = providers.gradleProperty('shaderpack')
-    def smokeDirectory = entityPbrSmoke ? 'build/smoke-entity-pbr-client' :
+    def smokeDirectory = dhStress ? 'build/smoke-dh-stress' : dhSmoke ? 'build/smoke-dh-client' : entityPbrSmoke ? 'build/smoke-entity-pbr-client' :
             (lightBvhSmoke ? 'build/smoke-light-bvh-client' : 'build/smoke-client')
     def dirtLightProbeBinding = file("${smokeDirectory}/dirt-light-probe-binding.txt")
+    def dhProbeBinding = file("$smokeDirectory/dh-probe-binding.txt")
     def entityPbrProbeBinding = file("${smokeDirectory}/entity-pbr-probe-binding.txt")
     sourceSets {
         smoke {
@@ -60,6 +79,9 @@ if (providers.gradleProperty('smokeTest').isPresent()) {
                 vmArgs '--enable-native-access=ALL-UNNAMED', '-Dmixin.debug.verify=true'
                 if (!selectedPack.isPresent()) vmArg '-Dvulkanite.smokeProbe=true'
                 if (lightBvhSmoke) vmArg '-Dvulkanite.lightBvhSmoke=true'
+                if (dhSmoke) vmArg '-Dvulkanite.dhSmoke=true'
+                if (dhStress) vmArgs '-Dvulkanite.dhStress=true', '-Dvulkanite.dhDetailQuads=120000'
+                if (dhOff) vmArg '-Dvulkanite.dhOff=true'
                 if (entityPbrSmoke) vmArg '-Dvulkanite.entityPbrSmoke=true'
                 programArgs '--graphicsBackend', 'vulkan', '--width', '640', '--height', '360', '--username', 'VulkaniteSmoke'
             }
@@ -67,11 +89,22 @@ if (providers.gradleProperty('smokeTest').isPresent()) {
     }
     tasks.register('prepareSmokeClient') {
         if (lightBvhSmoke && selectedPack.isPresent()) dependsOn 'prepareDirtRtLightBvh'
+        if (dhSmoke) dependsOn 'prepareDirtRtDh'
         if (entityPbrSmoke) dependsOn 'prepareDirtRtEntityPbr'
         doLast {
             def testDir = file(smokeDirectory)
             new File(testDir, 'config').mkdirs()
-            def packName = entityPbrSmoke ? 'Dirt RT Entity PBR' :
+            if (dhSmoke) {
+                new File(testDir, 'config/DistantHorizons.toml').text = """
+[client.advanced.autoUpdater]
+enableAutoUpdater = false
+[client.advanced.graphics.quality]
+lodChunkRenderDistanceRadius = ${dhStress ? 192 : 32}
+[common.worldGenerator]
+generationMaxChunkRadius = 32
+"""
+            }
+            def packName = dhSmoke ? 'Dirt RT DH' : entityPbrSmoke ? 'Dirt RT Entity PBR' :
                     (selectedPack.isPresent() ? (lightBvhSmoke ? 'Dirt RT Light BVH' : 'Dirt RT') : 'Vulkanite probe')
             new File(testDir, 'config/iris.properties').text = "enableShaders=true\nshaderPack=${packName}\n"
             def options = 'renderDistance:4\nsimulationDistance:5\nmaxFps:120\nenableVsync:false\npauseOnLostFocus:false\n'
@@ -106,7 +139,7 @@ if (providers.gradleProperty('smokeTest').isPresent()) {
             if (!resources.isEmpty()) options += "resourcePacks:${groovy.json.JsonOutput.toJson(resources)}\n"
             new File(testDir, 'options.txt').text = options
             new File(testDir, 'smoke-result.txt').delete()
-            def packDir = entityPbrSmoke || (lightBvhSmoke && selectedPack.isPresent())
+            def packDir = dhSmoke || entityPbrSmoke || (lightBvhSmoke && selectedPack.isPresent())
                     ? layout.buildDirectory.dir("shaderpacks/${packName}").get().asFile
                     : file(selectedPack.getOrElse('src/smoke/shaderpack'))
             if (!new File(packDir, 'shaders').isDirectory()) {
@@ -127,6 +160,27 @@ if (providers.gradleProperty('smokeTest').isPresent()) {
                 }
                 properties.append("\nbufferObject.${binding} = 16\n", 'UTF-8')
                 return binding
+            }
+            if (dhSmoke) {
+                new File(packShaders.parentFile.parentFile, 'Dirt RT DH.txt').text = dhOff ? 'RT_DH=0\n' : ''
+            }
+            if (dhSmoke && !dhOff) {
+                def binding = allocateProbeBinding()
+                dhProbeBinding.text = binding.toString()
+                def include = new File(packShaders, 'lib/rt/vulkanite/distant_horizons.glsl')
+                include.setText("layout(std430, set = 3, binding = $binding) buffer DhSmoke { uint markers; } dhSmoke;\n" +
+                        include.getText('UTF-8').replace('if (all(equal(c, candidate))) return true;',
+                        'if (all(equal(c, candidate))) { atomicOr(dhSmoke.markers, 2u); return true; }'), 'UTF-8')
+                def scene = new File(packShaders, 'lib/rt/raytrace/scene.glsl')
+                scene.setText(scene.getText('UTF-8').replace('surface.tint = dh.color.rgb;',
+                        'surface.tint = dh.color.rgb; if (any(greaterThan(dh.color.rgb, vec3(0.0)))) atomicOr(dhSmoke.markers, 1u);' +
+                        ' if (dh.tile > 0u && dh.tile < vltDhTiles.count) atomicOr(dhSmoke.markers, 4u);' +
+                        ' if ((vltDhMeshes[nonuniformEXT(hit.geometry & 0x3fffffu)].words[(hit.primitive >> 1u) * 24u + 4u] & 0x04000000u) != 0u) atomicOr(dhSmoke.markers, 8u);'), 'UTF-8')
+                if (dhStress) {
+                    def primary = new File(packShaders, 'lib/rt/raytrace/primary_pass.glsl')
+                    primary.setText(primary.getText('UTF-8').replace('float t = hit.distance;',
+                            'float t = hit.distance; if (t > 2048.0 && (hit.geometry & VLT_DH_FLAG) != 0u) atomicOr(dhSmoke.markers, 16u);'), 'UTF-8')
+                }
             }
             if (!selectedPack.isPresent()) {
                 // Iris resolves includes before it evaluates shader macros.
@@ -206,10 +260,19 @@ layout(std430, set = 3, binding = ${binding}) buffer VltEntityPbrSmoke {
     }
     tasks.named('runSmokeClient') {
         dependsOn 'prepareSmokeClient'
+        if (dhSmoke) {
+            doLast {
+                def result = new File(file(smokeDirectory), 'smoke-result.txt')
+                if (!result.isFile() || !result.text.startsWith('PASS')) {
+                    throw new GradleException('The Distant Horizons smoke test did not complete')
+                }
+            }
+        }
         def config = file("${smokeDirectory}/launch.cfg")
         jvmArgumentProviders.add({ ["-Dfabric.dli.config=${config.absolutePath}".toString()] }
                 as CommandLineArgumentProvider)
         doFirst {
+            if (dhSmoke && !dhOff) systemProperty 'vulkanite.dhProbeBinding', dhProbeBinding.text.trim()
             if (lightBvhSmoke && selectedPack.isPresent()) {
                 systemProperty 'vulkanite.dirtLightProbeBinding', dirtLightProbeBinding.text.trim()
             }

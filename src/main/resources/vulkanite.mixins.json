@@ -3,7 +3,10 @@
   "minVersion": "0.8",
   "package": "me.cortex.vulkanite.mixin",
   "compatibilityLevel": "JAVA_25",
+  "plugin": "me.cortex.vulkanite.compat.dh.DhMixinPlugin",
   "client": [
+    "dh.MixinLodBufferContainer",
+    "dh.MixinBlockRenderRegistry",
     "iris.MixinIrisRenderingPipeline",
     "iris.MixinProgramSet",
     "iris.MixinShaderPackSourceNames",

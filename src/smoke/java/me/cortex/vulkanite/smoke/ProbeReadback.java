@@ -36,7 +36,7 @@ final class ProbeReadback implements AutoCloseable {
         }
     }
 
-    Integer entityPbrMarkers() {
+    Integer markers() {
         if (!fence.awaitCompletion(0)) return null;
         try (var mapped = copy.map(true, false)) {
             return mapped.data().order(ByteOrder.nativeOrder()).getInt(0);

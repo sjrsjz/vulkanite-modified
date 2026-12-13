@@ -2,6 +2,7 @@ package me.cortex.vulkanite.acceleration;
 
 import me.cortex.vulkanite.client.rendering.entity.EntityGeometryFrame;
 import me.cortex.vulkanite.compat.IAccelerationBuildResult;
+import me.cortex.vulkanite.compat.dh.DhCompat;
 import me.cortex.vulkanite.lib.base.VContext;
 import me.cortex.vulkanite.lib.cmd.VCmdBuff;
 import me.cortex.vulkanite.lib.descriptors.VDescriptorSetLayout;
@@ -10,6 +11,7 @@ import me.cortex.vulkanite.lib.memory.VBuffer;
 import net.caffeinemc.mods.sodium.client.render.chunk.RenderSection;
 import net.caffeinemc.mods.sodium.client.render.chunk.compile.ChunkBuildOutput;
 import net.caffeinemc.mods.sodium.client.render.chunk.terrain.DefaultTerrainRenderPasses;
+import net.minecraft.client.Camera;
 import net.minecraft.core.SectionPos;
 
 import java.util.ArrayList;
@@ -29,6 +31,7 @@ public final class AccelerationManager implements AutoCloseable {
     private final Map<RenderSection, PendingMesh> pending = new LinkedHashMap<>();
     private EntityGeometryFrame entityFrame;
     private TerrainLightBvh terrainLights;
+    private DhScene distantHorizons;
 
     public AccelerationManager(VContext context) {
         this.context = context;
@@ -71,18 +74,20 @@ public final class AccelerationManager implements AutoCloseable {
             geometries.add(new AccelerationBlasBuilder.Geometry(vertices.quadCount(), vertices.data(),
                     attributes.get(pass), flags, lightEligible));
         }
+        tlas.pendingChanged(section);
         pending.put(section, new PendingMesh(version, geometries));
         data.setAccelerationGeometryData(null);
         data.setGeometryBuffersData(null);
     }
 
-    public VAccelerationStructure recordScene(VCmdBuff command, boolean terrainReady) {
+    public VAccelerationStructure recordScene(VCmdBuff command, boolean terrainReady, Camera camera) {
         var jobs = pending.entrySet().iterator();
         for (int count = 0; terrainReady && count < BUILDS_PER_FRAME && jobs.hasNext(); count++) {
             var entry = jobs.next();
             RenderSection section = entry.getKey();
             PendingMesh mesh = entry.getValue();
             jobs.remove();
+            tlas.pendingChanged(section);
             try {
                 if (!section.isDisposed() && versions.isCurrent(section, mesh.version())) {
                     var built = builder.build(command, mesh.geometries(), VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR);
@@ -106,6 +111,7 @@ public final class AccelerationManager implements AutoCloseable {
             }
         }
 
+        if (distantHorizons != null) distantHorizons.record(command, builder, tlas, pending.keySet(), camera);
         return tlas.build(command);
     }
 
@@ -134,7 +140,10 @@ public final class AccelerationManager implements AutoCloseable {
 
     private void discardPending(RenderSection section) {
         var mesh = pending.remove(section);
-        if (mesh != null) mesh.free();
+        if (mesh != null) {
+            tlas.pendingChanged(section);
+            mesh.free();
+        }
     }
 
     public void sectionRemove(RenderSection section) {
@@ -150,8 +159,26 @@ public final class AccelerationManager implements AutoCloseable {
         pending.clear();
         setEntityGeometry(null);
         tlas.clear();
+        if (distantHorizons != null) distantHorizons.clear();
         if (terrainLights != null) terrainLights.clear();
     }
+
+    public void attachDistantHorizons(DhScene scene) {
+        distantHorizons = scene;
+        DhCompat.capture = scene.capture;
+    }
+
+    public void detachDistantHorizons(DhScene scene) {
+        if (distantHorizons != scene) return;
+        DhCompat.capture = null;
+        tlas.retainLods(Set.of());
+        distantHorizons = null;
+    }
+
+    public DhScene.Stats getLodStats() { return distantHorizons == null ? null : distantHorizons.stats(tlas); }
+
+    public int getLodCount() { return tlas.getLodCount(); }
+    public Set<SectionPos> getLodOrigins() { return tlas.getLodOrigins(); }
 
     public void attachTerrainLights(TerrainLightBvh lights) {
         terrainLights = lights;

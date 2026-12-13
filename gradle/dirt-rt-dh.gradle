@@ -1,0 +1,154 @@
+tasks.register('prepareDirtRtDh') {
+    group = 'shaderpacks'
+    description = 'Build an opt-in Distant Horizons copy of Dirt RT for Vulkanite'
+    doLast {
+        def input = providers.gradleProperty('shaderpack').orNull
+        if (!input) throw new GradleException('Supply -Pshaderpack pointing to the Dirt RT directory')
+        def source = new File(file(input), 'shaders').canonicalFile
+        def destination = layout.buildDirectory.dir('shaderpacks/Dirt RT DH/shaders').get().asFile.canonicalFile
+        if (destination.toPath().startsWith(source.toPath()) || source.toPath().startsWith(destination.toPath())) {
+            throw new GradleException('Choose a different Dirt RT directory as the input')
+        }
+        def updates = [:]
+        def edit = { String path, String anchor, String replacement ->
+            String text = updates[path] ?: new File(source, path).getText('UTF-8').replace('\r\n', '\n')
+            if (text.count(anchor) != 1) throw new GradleException("Unsupported Dirt RT source in $path at $anchor")
+            updates[path] = text.replace(anchor, replacement)
+        }
+        def geometry = 'lib/rt/geometry_access.glsl'
+        def scene = 'lib/rt/raytrace/scene.glsl'
+        def props = 'shaders.properties'
+        if (!new File(source, props).isFile()) throw new GradleException("Missing $source/shaders.properties")
+        if (new File(source, props).getText('UTF-8').contains('rt.distantHorizons')) {
+            throw new GradleException('Use an unmodified Dirt RT input without an existing DH integration')
+        }
+
+        edit(props, 'screen.RAY_TRACING = ', 'screen.RAY_TRACING = RT_DH ')
+        ['en_us': ['Distant Horizons', 'Trace distant terrain with its own materials. Requires DH 3.4.1 and Vulkanite.'],
+         'zh_cn': ['远景地形光追', '追踪 Distant Horizons 远景并使用其独立材质。需要 DH 3.4.1 和 Vulkanite。']
+        ].each { locale, labels ->
+            def path = 'lang/' + locale + '.lang'
+            def lang = new File(source, path)
+            updates[path] = (lang.exists() ? lang.getText('UTF-8') : '') +
+                    "\noption.RT_DH = ${labels[0]}\noption.RT_DH.comment = ${labels[1]}\n"
+        }
+        edit(props, 'rt.0.dispatch =', '''#if defined(VULKANITE_DH) && RT_DH
+rt.distantHorizons = true
+#endif
+rt.0.dispatch =''')
+        edit(geometry, '#include "/lib/rt/data.glsl"', '''#include "/lib/rt/data.glsl"
+
+#define RT_DH 1 // Trace Distant Horizons terrain when supported. [0 1]
+#if defined(VULKANITE_DH) && RT_DH
+#define DIRT_RT_DH
+#include "/lib/rt/vulkanite/distant_horizons.glsl"
+#endif''')
+        // Only the camera ray and its projection need DH's far plane. Secondary rays retain Dirt RT's limit.
+        def camera = 'lib/rt/camera_state.glsl'
+        edit(camera, '    uint world_type;', '    uint world_type;\n    float dhFarPlane;')
+        edit(camera, '    float zFar = RT_MAX_TRACE_DISTANCE;', '    float zFar = max(RT_MAX_TRACE_DISTANCE, cam.dhFarPlane);')
+        edit('lib/rt/raytrace/primary_pass.glsl', 'SurfaceRayPayload hit = traceSurfaceRay(ro, rd);',
+                'SurfaceRayPayload hit = traceSurfaceRay(ro, rd, 0.0, max(RT_MAX_TRACE_DISTANCE, cam.dhFarPlane), false);')
+        edit('lib/rt/payload_pack.glsl', 'return key & ~ENTITY_INSTANCE_FLAG;', 'return key & 0x3fffffu;')
+        updates['lib/rt/vulkanite/distant_horizons.glsl'] =
+                file('src/main/resources/assets/vulkanite/shaders/include/distant_horizons.glsl').getText('UTF-8')
+
+        def anyHit = '''    #ifdef DIRT_RT_DH
+    if ((uint(gl_InstanceCustomIndexEXT) & VLT_DH_FLAG) != 0u) {
+        VltDhHit dh = vltDhLoad(uint(gl_InstanceCustomIndexEXT), uint(gl_PrimitiveID), baryCoord);
+        vec3 point = gl_WorldRayOriginEXT + gl_HitTEXT * gl_WorldRayDirectionEXT;
+        if (vltDhCovered(point, dh.normal) || dh.color.a < 0.1 || (dh.materialId == VLT_DH_WATER && SKIP_WATER)) {
+            ignoreIntersectionEXT;
+        }
+        return;
+    }
+    #endif
+'''
+        // Fog traces only solid terrain. General surface rays optionally skip transmissive hits.
+        ['lib/rt/raytrace_rahit.glsl': 'surfaceTraceSkipsTransmissive(payload.barycentrics)',
+         'ray6_0.rahit': 'true'].each { path, skipWater ->
+            edit(path, 'void main() {\n', 'void main() {\n' + anyHit.replace('SKIP_WATER', skipWater))
+        }
+        def shadow = 'lib/rt/sun_shadow_rahit.glsl'
+        edit(shadow, '''    uint blockTag = RT_QUAD_VERTEX(slot, quadIndex, 0u).blockAndMidBlock.x;
+    float t = gl_HitTEXT;
+    vec4 albedo = sampleHitCoverage(slot, quadIndex, firstCorner, blockTag,
+        baryCoord, shadow.cone.x + t * shadow.cone.y);''', '''    float t = gl_HitTEXT;
+    int blockID;
+    vec4 albedo;
+    #ifdef DIRT_RT_DH
+    if ((uint(gl_InstanceCustomIndexEXT) & VLT_DH_FLAG) != 0u) {
+        VltDhHit dh = vltDhLoad(uint(gl_InstanceCustomIndexEXT), primitive, baryCoord);
+        if (vltDhCovered(gl_WorldRayOriginEXT + t * gl_WorldRayDirectionEXT, dh.normal)) {
+            ignoreIntersectionEXT;
+            return;
+        }
+        albedo = dh.color;
+        blockID = dh.materialId == VLT_DH_WATER ? BLOCK_WATER : 0;
+    } else
+    #endif
+    {
+        uint blockTag = RT_QUAD_VERTEX(slot, quadIndex, 0u).blockAndMidBlock.x;
+        blockID = rtBlockID(blockTag);
+        albedo = sampleHitCoverage(slot, quadIndex, firstCorner, blockTag,
+            baryCoord, shadow.cone.x + t * shadow.cone.y);
+    }''')
+        edit(shadow, '    int blockID = rtBlockID(blockTag);\n', '')
+
+        edit(scene, 'SurfaceGeometry loadSurfaceGeometry(SurfaceRayPayload hit) {', '''SurfaceGeometry loadSurfaceGeometry(SurfaceRayPayload hit) {
+    #ifdef DIRT_RT_DH
+    if ((hit.geometry & VLT_DH_FLAG) != 0u) {
+        VltDhHit dh = vltDhLoad(hit.geometry, hit.primitive, hit.barycentrics);
+        SurfaceGeometry surface;
+        surface.normal = dh.normal;
+        vec3 axis = abs(dh.normal.y) < 0.99 ? vec3(0,1,0) : vec3(1,0,0);
+        surface.tangent = normalize(cross(axis, dh.normal));
+        surface.bitangentSign = 1.0;
+        surface.tint = dh.color.rgb;
+        surface.skylight = dh.light.x;
+        surface.blockID = dh.materialId == VLT_DH_WATER ? BLOCK_WATER : 0;
+        surface.entityTexture = -1;
+        // Preserve DH's independent material/tile identity for temporal material hashing.
+        surface.atlas = vec4(-1.0, float(dh.materialId), float(dh.tile & 255u), float(dh.tile >> 8u));
+        surface.uv = vec2(0);
+        surface.deltaUV = mat2(0);
+        return surface;
+    }
+    #endif''')
+        edit(scene, '    RtTextureFootprint footprint = surfaceTextureFootprint(', '''    #ifdef DIRT_RT_DH
+    if ((hit.geometry & VLT_DH_FLAG) != 0u) {
+        uint id = uint(surface.atlas.y);
+        vec4 base = vec4(pow(surface.tint, vec3(2.2)), 1.0);
+        // EDhApiBlockMaterial is independent of block.properties and LabPBR atlas indices.
+        vec4 spec = id == 4u ? vec4(0.45, 1.0, 0, 1) : vec4(0, 0.04, 0, 1);
+        if (id == 6u || id == 15u) spec.a = 254.0 / 255.0;
+        Material m = getMaterial(base, vec4(0.5, 0.5, 1.0, 1.0), spec, tbn,
+            wetStrength_global, wetness_global, surface.skylight, normal);
+        m.macroNormal = faceforward(normal, normal, direction);
+        return m;
+    }
+    #endif
+    RtTextureFootprint footprint = surfaceTextureFootprint(''')
+        project.sync { copy ->
+            copy.from(source)
+            copy.into(destination)
+        }
+        updates.each { name, text ->
+            def target = new File(destination, name)
+            target.parentFile.mkdirs()
+            target.setText(text, 'UTF-8')
+        }
+        logger.lifecycle("Dirt RT DH generated in $destination")
+    }
+}
+
+tasks.register('zipDirtRtDh', Zip) {
+    group = 'shaderpacks'
+    description = 'Package Dirt RT DH for the Minecraft shaderpacks directory'
+    dependsOn 'prepareDirtRtDh'
+    archiveFileName = 'Dirt RT DH.zip'
+    destinationDirectory = layout.buildDirectory.dir('shaderpacks')
+    from(layout.buildDirectory.dir('shaderpacks/Dirt RT DH')) {
+        include 'shaders/**'
+    }
+}
