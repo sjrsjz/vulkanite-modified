@@ -64,13 +64,13 @@ Other packs can opt in with `rt.entityPbr = true` in `shaders.properties`. Copy 
 
 [Distant Horizons 3.4.1 for 26.3](https://modrinth.com/mod/distanthorizons/version/IhoXrCRh) is optional at runtime. The adapter uses this release's internal mesh and tile layouts, so other versions leave the extension disabled. Gradle resolves the compile-only jar from Modrinth or uses a local copy supplied with `-PdhJar=/path/to/DistantHorizons.jar`. The release jar contains no DH classes.
 
-To adapt the current Dirt RT development pack, use the following task.
+If Dirt RT already has **Ray Tracing > Distant Horizons** (`RT_DH`), select its directory in Iris and enable DH terrain rendering. To adapt a compatible older copy or package a directory that already includes DH support, run the following task.
 
 ```sh
 bash ./gradlew zipDirtRtDh -Pshaderpack="/path/to/Dirt RT"
 ```
 
-Copy `build/shaderpacks/Dirt RT DH.zip` to the shaderpacks directory and select it in Iris. Enable DH terrain rendering and use **Ray Tracing > Distant Horizons** (`RT_DH`, enabled by default). The task copies the pack and preserves the input files. Without DH or with this option off, the pack uses ordinary Vulkanite geometry. Iris may report that this pack lacks a DH raster program. The ray passes can use LODs independently of `dh_terrain`.
+Copy `build/shaderpacks/Dirt RT DH.zip` to the shaderpacks directory and select it in Iris. The task preserves the input files and copies an existing integration unchanged. The generated integration enables `RT_DH` by default. Without DH or with this option off, the pack uses ordinary Vulkanite geometry. Iris may report that this pack lacks a DH raster program. The ray passes can use LODs independently of `dh_terrain`.
 
 Vulkanite copies the 24-byte vertices before DH recycles its buffers. The active level's quadtree controls which sections exist, including off-camera sections for secondary rays. Unloaded and empty sections leave the TLAS immediately. Replacements at the same position and adjacent parent/child transitions get priority over ordinary builds. A section changing quality keeps its current BLAS until its replacement is ready. Near terrain takes over a column after the pending Sodium meshes in that column have uploaded.
 
@@ -82,7 +82,7 @@ Dense sections can use a 16 x 16 height field derived from their visible box top
 
 The default soft budget estimates 256 bytes per quad and reserves about one sixteenth of the largest device-local heap for LOD geometry. Override it with `-Dvulkanite.dhDetailQuads=2000000`. Coverage can exceed this target when the minimum representations already cost more. Descriptor limits still apply. The `Vulkanite/DH` log reports budget pressure and descriptor exhaustion.
 
-Vulkanite 0.0.8-vulkan.6 uses the same Dirt RT DH pack as 0.0.8-vulkan.5. Its primary visibility ray and projection use the larger of the original 2,048 blocks and the Iris DH far plane. Secondary rays retain their original range. The old pack keeps its fixed primary distance even with the updated mod.
+The updated Dirt RT integration uses the Iris DH far plane for projection, primary visibility, path continuations, sun visibility and radiance cache probes. At 256 chunks this gives a limit of about 6,517 blocks. Actual terrain coverage depends on the loaded DH sections. Rays to individual lights stop at the emitter and fog shadows cover the fog volume. With DH inactive, the general ray limit returns to 2,048 blocks. Earlier versions of the pack only extended primary visibility.
 
 DH uses its own material IDs, baked vertex colors and 16 x 16 ratio tiles. The shader decodes those tiles and their alpha independently of the Minecraft block atlas. It uses geometric normals, recognizes water and approximates metal, lava and illuminated blocks. DH does not supply the original LabPBR maps or a reliable per-block emission strength. The terrain Light BVH remains limited to native terrain.
 

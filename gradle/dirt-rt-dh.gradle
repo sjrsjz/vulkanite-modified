@@ -19,36 +19,73 @@ tasks.register('prepareDirtRtDh') {
         def scene = 'lib/rt/raytrace/scene.glsl'
         def props = 'shaders.properties'
         if (!new File(source, props).isFile()) throw new GradleException("Missing $source/shaders.properties")
-        if (new File(source, props).getText('UTF-8').contains('rt.distantHorizons')) {
-            throw new GradleException('Use an unmodified Dirt RT input without an existing DH integration')
+        if (new File(source, props).getText('UTF-8') =~ /(?m)^\s*rt\.distantHorizons\s*=/) {
+            if (!new File(source, 'lib/rt/vulkanite/distant_horizons.glsl').isFile()) {
+                throw new GradleException('Dirt RT declares DH support but is missing the Vulkanite DH include')
+            }
+            // Native Dirt RT integration already owns its shaders and settings.
+            project.sync { copy ->
+                copy.from(source)
+                copy.into(destination)
+            }
+            logger.lifecycle("Using Dirt RT's built-in DH support from $source")
+            return
         }
 
+        edit('lib/settings.glsl', '#define RAY_BOUNCES ', '''#define RT_DH 1 // Trace Distant Horizons terrain up to the DH far plane. [0 1]
+#define RAY_BOUNCES ''')
         edit(props, 'screen.RAY_TRACING = ', 'screen.RAY_TRACING = RT_DH ')
-        ['en_us': ['Distant Horizons', 'Trace distant terrain with its own materials. Requires DH 3.4.1 and Vulkanite.'],
-         'zh_cn': ['远景地形光追', '追踪 Distant Horizons 远景并使用其独立材质。需要 DH 3.4.1 和 Vulkanite。']
+        ['en_us': ['Distant Horizons', 'Trace distant terrain with DH materials. Ray range follows the DH view distance. Requires DH 3.4.1 and Vulkanite.', 'Off', 'On'],
+         'zh_cn': ['远景地形光追', '使用 Distant Horizons 的远景地形和材质，光追距离随 DH 视距调整。需要 DH 3.4.1 和 Vulkanite。', '关', '开']
         ].each { locale, labels ->
             def path = 'lang/' + locale + '.lang'
-            def lang = new File(source, path)
-            updates[path] = (lang.exists() ? lang.getText('UTF-8') : '') +
-                    "\noption.RT_DH = ${labels[0]}\noption.RT_DH.comment = ${labels[1]}\n"
+            edit(path, 'option.RAY_BOUNCES = ', """option.RT_DH = ${labels[0]}
+option.RT_DH.comment = ${labels[1]}
+value.RT_DH.0 = ${labels[2]}
+value.RT_DH.1 = ${labels[3]}
+option.RAY_BOUNCES = """)
         }
-        edit(props, 'rt.0.dispatch =', '''#if defined(VULKANITE_DH) && RT_DH
+        edit(props, '#if RT_ENTITY_PBR', '''#if defined(VULKANITE_DH) && RT_DH
 rt.distantHorizons = true
 #endif
-rt.0.dispatch =''')
-        edit(geometry, '#include "/lib/rt/data.glsl"', '''#include "/lib/rt/data.glsl"
+#if RT_ENTITY_PBR''')
+        edit(geometry, '#include "/lib/rt/data.glsl"', '''#include "/lib/settings.glsl"
+#include "/lib/rt/data.glsl"
 
-#define RT_DH 1 // Trace Distant Horizons terrain when supported. [0 1]
 #if defined(VULKANITE_DH) && RT_DH
 #define DIRT_RT_DH
 #include "/lib/rt/vulkanite/distant_horizons.glsl"
 #endif''')
-        // Only the camera ray and its projection need DH's far plane. Secondary rays retain Dirt RT's limit.
         def camera = 'lib/rt/camera_state.glsl'
-        edit(camera, '    uint world_type;', '    uint world_type;\n    float dhFarPlane;')
-        edit(camera, '    float zFar = RT_MAX_TRACE_DISTANCE;', '    float zFar = max(RT_MAX_TRACE_DISTANCE, cam.dhFarPlane);')
-        edit('lib/rt/raytrace/primary_pass.glsl', 'SurfaceRayPayload hit = traceSurfaceRay(ro, rd);',
-                'SurfaceRayPayload hit = traceSurfaceRay(ro, rd, 0.0, max(RT_MAX_TRACE_DISTANCE, cam.dhFarPlane), false);')
+        edit(camera, '    uint world_type;\n} cam;', '''    uint world_type;
+    float dhFarPlane; // Vulkanite byte 140, zero when DH rendering is inactive.
+} cam;
+
+float rtTraceDistance() {
+    #if defined(VULKANITE_DH) && RT_DH
+    if (cam.dhFarPlane > 0.0) return cam.dhFarPlane;
+    #endif
+    return RT_MAX_TRACE_DISTANCE;
+}''')
+        edit(camera, 'float zFar = RT_MAX_TRACE_DISTANCE;', 'float zFar = rtTraceDistance();')
+        // Camera and continuation rays share the same overload. Targeted shadow rays
+        // still end at their sampled light, and fog traces only span the fog volume.
+        [scene, 'lib/rt/raytrace/lighting.glsl', 'lib/rt/raytrace/path_trace.glsl',
+         'lib/rt/radiance_cache_rgen.glsl'].each { path ->
+            edit(path, 'RT_MAX_TRACE_DISTANCE', 'rtTraceDistance()')
+        }
+        edit('lib/rt/vulkanite/terrain_lights.glsl', '''    #ifdef RADIANCE_CACHE_TRACE
+    // Match the shadow ray's lower bound in the reverse MIS evaluation.
+    return distance > 0.002 + RADIANCE_CACHE_SURFACE_EPSILON && distance < RT_MAX_TRACE_DISTANCE;
+    #else
+    return distance > 0.002 && distance < RT_MAX_TRACE_DISTANCE;
+    #endif''', '''    // Match the shadow ray's lower bound in the reverse MIS evaluation.
+    #ifdef RADIANCE_CACHE_TRACE
+    const float minDistance = 0.002 + RADIANCE_CACHE_SURFACE_EPSILON;
+    #else
+    const float minDistance = 0.002;
+    #endif
+    return distance > minDistance && distance < rtTraceDistance();''')
         edit('lib/rt/payload_pack.glsl', 'return key & ~ENTITY_INSTANCE_FLAG;', 'return key & 0x3fffffu;')
         updates['lib/rt/vulkanite/distant_horizons.glsl'] =
                 file('src/main/resources/assets/vulkanite/shaders/include/distant_horizons.glsl').getText('UTF-8')
